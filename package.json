@@ -2,7 +2,7 @@
   "name": "markout-fee",
   "version": "1.0.0",
   "private": true,
-  "description": "A fee that learns. The pool measures whether its own past trades turned out to be informed, and charges the next one accordingly.",
+  "description": "A Uniswap v4 dynamic-fee hook that grades each swap by whether the price kept moving afterwards (markout) and charges the next swap a fee that rises with the pool's measured toxicity.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -13,13 +13,15 @@
     "uniswap",
     "uniswap-v4",
     "uniswap-hooks",
+    "uniswap-v4-hooks",
+    "solidity",
+    "foundry",
     "defi",
     "amm",
-    "solidity",
-    "mev",
     "dynamic-fee",
     "markout",
     "adverse-selection",
+    "mev",
     "oracle-free"
   ],
   "scripts": {

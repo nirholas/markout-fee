@@ -4,7 +4,7 @@ Operating notes for AI coding agents (Claude Code, Codex, Cursor, Copilot and ot
 
 ## What this repository is
 
-A fee that learns. The pool measures whether its own past trades turned out to be informed, and charges the next one accordingly.
+MarkoutFee is a Uniswap v4 dynamic-fee hook that grades each swap by whether the price kept moving the same way afterwards, keeps a running toxicity score from those verdicts, and charges the next swap a fee that rises with the score.
 
 - Homepage: https://markout-fee.pages.dev
 - Source: https://github.com/nirholas/markout-fee
@@ -13,31 +13,38 @@ A fee that learns. The pool measures whether its own past trades turned out to b
 
 ## Repository layout
 
-- `docs/`
-- `lib/`
-- `script/`
-- `src/`
-- `test/`
-- `web/`
-- `README.md`
-- `LICENSE`
-- `package.json`
-
-Tests live in `test/`. Add or update a test next to the code you change.
+- `src/hooks/MarkoutFeeHook.sol`: the hook (callbacks `afterInitialize`, `beforeSwap`, `afterSwap`; mask `0x10c0`).
+- `src/base/`: `ForgeFeeHook` (OpenZeppelin `BaseOverrideFee` plus metadata), `ForgeMetadata`, `PoolConfigurable` (per-pool `configure`, locked once the pool exists).
+- `src/demo/`: faucet tokens and a router used only by `script/DeployLocal.s.sol` and the site demo.
+- `src/libraries/`: `FeeMath` (fee clamping), `Chains` (PoolManager address book).
+- `test/MarkoutFeeHook.t.sol`: hook tests, including a fuzz test on score and fee bounds.
+- `script/Deploy.s.sol`: mines a CREATE2 salt and deploys with the chain's `PoolManager`. `script/DeployLocal.s.sol`: local stack for the site demo.
+- `hook.json`: generated manifest that `specURI()` points at. `web/`: the static site (`node web/build.mjs`, output in the gitignored `web/dist`). `docs/`: deploying and integrating notes.
+- `lib/`: git submodules (forge-std, v4-core, v4-periphery, uniswap-hooks, openzeppelin-contracts).
 
 ## Setup
 
 ```bash
-npm install
+git clone --recurse-submodules https://github.com/nirholas/markout-fee
+cd markout-fee
 ```
 
 ## Commands
 
 | Task | Command |
 |---|---|
-| build | `npm run build` |
+| build | `forge build` |
+| test | `forge test` |
+| build the site | `node web/build.mjs` |
 
-Run the test and lint commands above before you consider a change finished. If a command fails on code you did not touch, say so in your report instead of silently skipping it.
+There is no npm install step: `package.json` only holds metadata and script aliases.
+
+## Rules for this repo
+
+- The hook has no owner and no admin function. Do not add one.
+- `configure` terms are final once the pool exists. Keep that property.
+- Compute the address mask from `getHookPermissions()` (`0x10c0`) and keep `script/Deploy.s.sol` `FLAGS` equal to it.
+- Never claim a deployment: `hook.json` addresses are deterministic and have no code at them.
 
 ## Conventions
 

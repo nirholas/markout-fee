@@ -1,18 +1,36 @@
 # MarkoutFee
 
-<!-- three.ws:badges -->
-[![GitHub stars](https://img.shields.io/github/stars/nirholas/markout-fee?style=flat&logo=github)](https://github.com/nirholas/markout-fee/stargazers) [![License](https://img.shields.io/github/license/nirholas/markout-fee?style=flat)](https://github.com/nirholas/markout-fee/blob/HEAD/LICENSE) [![Last commit](https://img.shields.io/github/last-commit/nirholas/markout-fee?style=flat)](https://github.com/nirholas/markout-fee/commits) [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat)](https://github.com/nirholas/markout-fee/pulls) [![AI agent friendly](https://img.shields.io/badge/AI%20agents-AGENTS.md%20%2B%20llms.txt-6d5dfc?style=flat)](https://github.com/nirholas/markout-fee/blob/HEAD/AGENTS.md)
-<!-- /three.ws:badges -->
+MarkoutFee is a Uniswap v4 dynamic-fee hook that grades each swap by whether the price kept moving the same way afterwards, keeps a running toxicity score from those verdicts, and charges the next swap a fee that rises with the score.
 
-
-**A fee that learns. The pool measures whether its own past trades turned out to be informed, and charges the next one accordingly.**
-
-A production Uniswap v4 hook. It prices every swap by overriding the pool's LP fee, so the value it captures is paid to in-range liquidity and never to the hook. No owner, no pause switch, no upgrade path.
+**Unaudited.** No third party has reviewed this code. This repository publishes no deployed address: the deterministic addresses in `hook.json` have no code at them, so you mine a salt and deploy your own copy.
 
 - **Site:** https://markout-fee.pages.dev
 - **Catalogue:** https://hookforge.pages.dev
 - **Contract:** [`src/hooks/MarkoutFeeHook.sol`](src/hooks/MarkoutFeeHook.sol)
 - **Licence:** Apache-2.0
+
+## What it does
+
+| | |
+| --- | --- |
+| Callbacks | `afterInitialize`, `beforeSwap`, `afterSwap` (3 of 14) |
+| Address mask | `0x10c0` (`AFTER_INITIALIZE` 1<<12, `BEFORE_SWAP` 1<<7, `AFTER_SWAP` 1<<6) |
+| Fee | Dynamic. Each swap pays `baseFee + maxSurcharge * toxicity`, capped at the 100% protocol maximum. The pool must be created with `LPFeeLibrary.DYNAMIC_FEE_FLAG`. |
+| Where the fee goes | To in-range liquidity providers. It is an LP fee override: the hook takes none and no return-delta flag is set. |
+| Funds | None held. Its storage is the last-swap mark and a toxicity score per pool. |
+| Pools served | Any number. Each pool key is configured separately with its own five parameters. |
+| Signal | The pool's own tick history only. No oracle, no external data. |
+| Admin | None. No owner, no pause, no upgrade path. |
+
+## What it does not do
+
+- It does not price a swap from the swap itself. Size, volatility and gas play no part; the fee comes only from the score earned by earlier swaps.
+- It does not grade a swap until a later swap arrives, and the evidence is the tick that later swap leaves behind, so it includes that swap's own price impact.
+- It does not grade swaps that follow each other closer than `minHorizon`. Every swap replaces the stored mark whether or not it was graded, so a pool whose swaps usually arrive less than `minHorizon` seconds apart rarely updates its score (a new pool stays at `baseFee`).
+- It does not tell informed flow from a trend. A sustained one-directional run grades as informed.
+- It does not react quickly to a change of regime: the score is an exponentially weighted average (`alphaWad` per verdict), so the old fee persists until it catches up.
+- It does not work on a static-fee pool: initialization is rejected with `NotDynamicFee`.
+- It does not allow its five parameters to change once the pool exists.
 
 ## How it works
 
@@ -38,34 +56,38 @@ The verdict on a swap arrives with the next swap, so a pool that trades once a d
 
 ## Using it
 
-Uniswap v4 removed `hookData` from `initialize`, so per-pool parameters arrive out of band. Fix them for a pool key whose pool does not exist yet, then initialize. Nobody can change them afterwards, including you.
+The constructor takes one argument, the chain's Uniswap v4 `PoolManager`. The address must carry the `0x10c0` permission bits, so it is deployed with a mined CREATE2 salt (`script/Deploy.s.sol` mines it and resolves the `PoolManager` from the chain id).
+
+Uniswap v4 removed `hookData` from `initialize`, so per-pool parameters arrive out of band. Call `configure` for a pool key whose pool does not exist yet, then initialize. Once the pool exists the terms are final. Until then anyone can call `configure` again for the same key and replace them, so configure and initialize in one transaction (or read `configOf` right before you initialize).
 
 ```solidity
+MarkoutFeeHook hook = new MarkoutFeeHook{salt: salt}(poolManager);
+
 hook.configure(
-    key,
+    key, // key.fee must be LPFeeLibrary.DYNAMIC_FEE_FLAG and key.hooks the hook
     MarkoutFeeHook.Config({
-        baseFee: /* uint24 */ 0,
-        maxSurcharge: /* uint24 */ 0,
-        alphaWad: /* uint64 */ 0,
-        minHorizon: /* uint32 */ 0,
-        saturationTicks: /* uint24 */ 0
+        baseFee: 500,          // 0.05% while measured flow is harmless
+        maxSurcharge: 9_500,   // up to 1.00% in total at a toxicity of 1
+        alphaWad: 0.1e18,      // each verdict moves the score by 10%
+        minHorizon: 60,        // seconds before a swap can be graded
+        saturationTicks: 50    // 50 ticks of continuation reads as fully informed
     })
 );
 
 poolManager.initialize(key, startingSqrtPriceX96);
 ```
 
-The pool's `fee` field must be `LPFeeLibrary.DYNAMIC_FEE_FLAG`. The hook rejects a pool initialized without it.
+Read the measurement with `toxicityOf(id)` (WAD, 1e18 = fully informed), `gradedCount(id)`, `quoteFee(id)`, `previewGrade(id)` and `feeAtToxicity(id, toxicityWad)`. The hook emits `FlowGraded` and `FlowPriced`.
 
 ### Parameters
 
 | Parameter | Type | Units |
 | --- | --- | --- |
-| `baseFee` | `uint24` | hundredths of a bip (`3000` = 0.30%) |
-| `maxSurcharge` | `uint24` | hundredths of a bip (`3000` = 0.30%) |
-| `alphaWad` | `uint64` | fixed point, `1e18` = 1.0 |
-| `minHorizon` | `uint32` | seconds |
-| `saturationTicks` | `uint24` | ticks |
+| `baseFee` | `uint24` | hundredths of a bip (`3000` = 0.30%), the fee at zero toxicity |
+| `maxSurcharge` | `uint24` | hundredths of a bip, added at a toxicity of 1. `baseFee + maxSurcharge` must stay below 1,000,000 |
+| `alphaWad` | `uint64` | fixed point, `1e18` = 1.0. In (0, 1e18]: the weight of each new verdict |
+| `minHorizon` | `uint32` | seconds a swap must age before it can be graded |
+| `saturationTicks` | `uint24` | ticks of continuation scored as fully informed, larger moves are clamped. Not zero |
 
 ## What it reverts with
 
@@ -111,7 +133,7 @@ forge build
 forge test
 ```
 
-Foundry 1.7 or newer, Solidity 0.8.26, EVM version `cancun` (Uniswap v4 requires transient storage).
+Solidity 0.8.26, EVM version `cancun` (Uniswap v4 requires transient storage). The tests were run with Foundry 1.10.1.
 
 ## Deploy
 
@@ -127,34 +149,54 @@ Needs `PRIVATE_KEY` in the environment and a funded deployer on the target chain
 
 ## Status
 
-**Unaudited.** Built to an audited shape, on OpenZeppelin's audited hook bases, and tested against a real `PoolManager`. No third party has reviewed it. Read "where it does not help" above before putting money behind it.
+**Unaudited.** The hook extends OpenZeppelin's `BaseHook` from the `uniswap-hooks` library and is tested against a real `PoolManager`. No third party has reviewed it. Read "where it does not help" above before putting money behind it.
 
 Not affiliated with Uniswap Labs.
 
-## Star History
+## FAQ
 
-[![Star History Chart](https://api.star-history.com/svg?repos=nirholas/markout-fee&type=Date)](https://www.star-history.com/#nirholas/markout-fee&Date)
+### What is MarkoutFee?
+
+A Uniswap v4 hook (`MarkoutFeeHook`) that overrides the pool's LP fee on every swap. The fee comes from a toxicity score the pool computes from its own past swaps, not from the incoming swap.
+
+### How does it decide that a swap was informed?
+
+When a swap lands, the hook compares the tick it leaves with the tick the previous swap left. If the price moved further in the direction the previous swap pushed it, that swap is scored as informed, scaled by the distance and clamped at `saturationTicks`. If the price came back, it scores zero. This is a markout, the standard way a market maker grades its own flow.
+
+### What fee does it charge?
+
+`fee = baseFee + maxSurcharge * toxicity`, where toxicity runs from 0 to 1 (WAD) and the result is capped at the 100% protocol maximum. A new pool starts at `baseFee`.
+
+### How quickly does the fee react?
+
+Slowly by design. Each graded swap moves the score by `alphaWad` of the gap between the score and the new verdict. A swap is graded only if at least `minHorizon` seconds have passed since the previous swap, and the verdict arrives with the next swap, so a regime change is charged at the old rate until the average catches up.
+
+### Why does the pool have to use a dynamic fee?
+
+Only a pool created with `LPFeeLibrary.DYNAMIC_FEE_FLAG` lets a hook set the fee per swap. The hook rejects other pools at initialization with `NotDynamicFee`.
+
+### Does the hook keep any of the fee?
+
+No. The override sets the pool's LP fee, which is paid to in-range liquidity. The hook sets no return-delta flag and holds no tokens.
+
+### Can I read a pool's toxicity score on-chain?
+
+Yes. `toxicityOf(id)` and `gradedCount(id)` are public, `quoteFee(id)` returns the fee the next swap would pay, `previewGrade(id)` shows what the pending swap would score now, and `feeAtToxicity(id, x)` evaluates the fee curve at any score.
+
+### Can the parameters change after the pool exists?
+
+No. `configure` reverts with `PoolAlreadyInitialized` once the pool exists. Before that it has no one-shot guard, so anyone can call it again for the same key and overwrite the terms: configure and initialize in one transaction.
+
+### Which permission bits does it need, and is it deployed or audited?
+
+`afterInitialize`, `beforeSwap` and `afterSwap`: mask `0x10c0`. It is unaudited and this repository lists no live deployment. `forge test` runs 13 tests, and `script/Deploy.s.sol` takes only the `PoolManager` for the current chain.
 
 <!-- three.ws:growth -->
-## Support the project
-
-If markout-fee saves you time, **[star it on GitHub](https://github.com/nirholas/markout-fee)**. Stars are how other developers and AI agents find the repositories worth trusting, and they cost you one click.
-
-Know someone who would use it? [Post on X](https://twitter.com/intent/tweet?text=markout-fee%3A%20A%20fee%20that%20learns&url=https%3A%2F%2Fgithub.com%2Fnirholas%2Fmarkout-fee) · [Share on Bluesky](https://bsky.app/intent/compose?text=markout-fee%3A%20A%20fee%20that%20learns%20https%3A%2F%2Fgithub.com%2Fnirholas%2Fmarkout-fee) · [Share on LinkedIn](https://www.linkedin.com/sharing/share-offsite/?url=https%3A%2F%2Fgithub.com%2Fnirholas%2Fmarkout-fee) · [Submit to Hacker News](https://news.ycombinator.com/submitlink?u=https%3A%2F%2Fgithub.com%2Fnirholas%2Fmarkout-fee&t=markout-fee%3A%20A%20fee%20that%20learns) · [Share on Reddit](https://www.reddit.com/submit?url=https%3A%2F%2Fgithub.com%2Fnirholas%2Fmarkout-fee&title=markout-fee%3A%20A%20fee%20that%20learns)
-
-## Built for AI agents too
-
-Coding agents and LLM tooling can read this repo directly: [AGENTS.md](./AGENTS.md), [llms.txt](./llms.txt), [llms-full.txt](./llms-full.txt). Point an agent at `https://github.com/nirholas/markout-fee` and it has the context it needs.
-
 ## More from the same author
 
 - [All repositories by nirholas](https://github.com/nirholas/nirholas#readme): the full catalog, grouped by topic
 - [three.ws](https://three.ws): the platform for 3D AI agents with Solana wallets, a skill marketplace and x402 payments
 - Questions or ideas: [open an issue](https://github.com/nirholas/markout-fee/issues) or [start a discussion](https://github.com/nirholas/markout-fee/discussions)
-
-## Contributors
-
-[![Contributors](https://contrib.rocks/image?repo=nirholas/markout-fee)](https://github.com/nirholas/markout-fee/graphs/contributors)
 
 <!-- /three.ws:growth -->
 
